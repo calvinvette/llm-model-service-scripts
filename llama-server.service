@@ -1,0 +1,17 @@
+[Unit]
+Description=llama-server (model preset router)
+After=network.target
+
+[Service]
+Type=exec
+User=calvin
+Group=calvin
+WorkingDirectory=/home/calvin/models
+EnvironmentFile=-/run/llama-server.env
+ExecStart=/home/calvin/models/scripts/llama-server-start.sh --foreground
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

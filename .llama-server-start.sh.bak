@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="${PROJECT_DIR}/bin:${PATH}"
+
+cd ${PROJECT_DIR}
+
+if [ ! -d /var/log/llama-server ]; then
+	sudo mkdir -p /var/log/llama-server 
+	sudo chgrp adm /var/log/llama-server 
+	sudo chmod 770 /var/log/llama-server
+fi
+
+exec llama-server \
+  --models-preset ${PROJECT_DIR}/llama-server.ini \
+  --kv-unified \
+  --chat-template-kwargs '{"enable_thinking":false}' \
+  --host 0.0.0.0 \
+  --port 1701 \
+  >> /var/log/llama-server/llama-server.log \
+  2>> /var/log/llama-server/llama-server.err &
+
+exit
+
+# These are historical...
+
+# --spec-type draft-mtp
+# llama-server -m Qwen3.5-4B-MTP-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 4 --kv-unified --port 8080
+
+# Qwen3.5-4B MTP 
+llama-server \
+  -m ~/models/Qwen3.5-4B-Q4_K_M.gguf/Qwen3.5-4B-Q4_K_M.gguf \
+  --alias qwen3.5-4b \
+  --spec-type draft-mtp \
+  --spec-draft-n-max 4 \
+  --kv-unified \
+  --host 0.0.0.0 \
+  --port 1701 \
+  -c 32768 \
+  -ngl 99 \
+  -fa on \
+  -np 1 \
+  --jinja
+  
+# Context size of 262144 (256k) blows up the poor mac :-( MTP alone is 1.3GB on that
+# -c 131072 \
+
+# Qwen3-4B
+# llama-server \
+#   -m models/Qwen3-4B-Q4_K_M.gguf/Qwen3-4B-Q4_K_M.gguf \
+#   --alias qwen3-4b \
+#   --host 127.0.0.1 \
+#   --port 1701 \
+#   -c 40960 \
+#   -ngl 99 \
+#   --jinja
+
+#llama-server -m models/Qwen3-4B-Q4_K_M.gguf/Qwen3-4B-Q4_K_M.gguf --host 127.0.0.1 --port 1701 -c 131000 -ngl 99 --chat-template qwen_3
+
+#llama-server -m models/Qwen3-4B-Q4_K_M.gguf/Qwen3-4B-Q4_K_M.gguf --host 127.0.0.1 --port 1701 -c 131000 -ngl 99
