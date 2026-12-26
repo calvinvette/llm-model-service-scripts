@@ -1,0 +1,10 @@
+#!/bin/bash
+# NInfer JP7.2 on this Jetson Orin. Start transiently or install for boot.
+set -euo pipefail
+self=$(realpath "$0")
+home=$(dirname "$(dirname "$(dirname "$self")")")
+model=$home/models/qwen3_8_27b.ninfer
+model_id=qwen3.8-27b
+port=8080
+options=(--kv-dtype int8)
+source "$(dirname "$self")/ninfer-service.bash"

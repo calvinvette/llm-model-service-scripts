@@ -20,7 +20,7 @@ HOME = Path.home()
 LOCAL = "http://127.0.0.1"
 GLIMMER_URL = LOCAL + ":8000/v1"
 GLIMMER_RESPONSES_URL = LOCAL + ":8001/v1"
-MODEL_ALIASES = {"muse-inference": "glimmer", "glimmer_1_5": "glimmer"}
+MODEL_ALIASES = {"ninfer-qwen38": "ninfer-qwen38-27b", "ninfer-qwen4": "ninfer-qwen4-moe", "qwen4-moe": "ninfer-qwen4-moe", "muse-inference": "glimmer", "glimmer_1_5": "glimmer"}
 STAMP = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
@@ -64,6 +64,7 @@ def catalog(include_proxy):
         "nari-llama": (LOCAL + ":8080/v1", "nari-llama", 4096, None),
         "ninfer-qwen38-27b": (LOCAL + ":8080/v1", "qwen3.8-27b", 32768, None),
         "ninfer-qwen36-35b-a3b": (LOCAL + ":8080/v1", "qwen3.6-35b-a3b", 32768, None),
+        "ninfer-qwen4-moe": (LOCAL + ":8081/v1", "qwen4-moe", 32768, None),
         "qwen4-35b-a3b": (LOCAL + ":1701/v1", "qwen4-35b-a3b", 32768, None),
     }
     tess_dir = directory("TESS_MODEL_DIR", ROOT / "Tess-4.5-26B-A3B-GGUF")
@@ -82,6 +83,8 @@ def catalog(include_proxy):
             result[section] = (LOCAL + ":1701/v1", model.get("alias", section),
                                model.getint("ctx-size", 32768), None)
     result["glimmer"] = (GLIMMER_URL, "glimmer_1_5", 16384, None)
+    result["magnitude-qwen4-35b-a3b"] = (
+        LOCAL + ":10100/inference/v1", "local:qwen4-35b-a3b-q4_k_m:d5a8fa3058a8", 393216, None)
     if include_proxy:
         with (ROOT / "litellm/config.yaml").open() as source:
             proxy = yaml_parser().load(source)
@@ -239,7 +242,10 @@ def profile(agent, key, route):
         if secret:
             provider["env_key"] = "LITELLM_API_KEY"
     else:
-        config.setdefault("env", {}).update(ANTHROPIC_BASE_URL=base.removesuffix("/v1"),
+        anthropic_base = base.removesuffix("/v1")
+        if key == "magnitude-qwen4-35b-a3b" and anthropic_base.endswith("/inference"):
+            anthropic_base += "/anthropic"
+        config.setdefault("env", {}).update(ANTHROPIC_BASE_URL=anthropic_base,
                                             ANTHROPIC_AUTH_TOKEN=secret or "local")
     return (path, old, render(config, kind), before), shlex.join(command)
 
@@ -260,7 +266,7 @@ def private_write(path, contents):
 def main():
     parser = argparse.ArgumentParser(prog=Path(sys.argv[1]).name, description="Register local chat models in agent config files.")
     parser.add_argument("--agent", action="append", help="Agent IDs, comma-separated or repeated, or all")
-    parser.add_argument("--model", action="append", help="Model IDs, comma-separated or repeated, or all (glimmer also accepts muse-inference and glimmer_1_5)")
+    parser.add_argument("--model", action="append", help="Model IDs, comma-separated or repeated, or all (ninfer-qwen38 selects ninfer-qwen38-27b, ninfer-qwen4 or qwen4-moe selects ninfer-qwen4-moe, glimmer also accepts muse-inference and glimmer_1_5)")
     parser.add_argument("--list", action="store_true", help="List agents and model routes")
     parser.add_argument("--apply", action="store_true", help="Write config files with backups; default is a preview")
     parser.add_argument("--via-litellm", action="store_true", help="Also offer matching LiteLLM aliases; uses LITELLM_API_KEY if exported")
@@ -272,6 +278,8 @@ def main():
         print("Agents:", ", ".join(AGENTS))
         for key, (url, wire, _, _) in models.items():
             print(f"  {key}: {url} ({wire})")
+        print("ninfer-qwen38-svc starts ninfer-qwen38-27b (Qwen3.8-27B).")
+        print("ninfer-qwen4-svc targets ninfer-qwen4-moe (Qwen4-35B-A3B, requires a Qwen4Moe-capable build).")
         print(f"Glimmer (muse-inference) uses {GLIMMER_RESPONSES_URL} for Codex. Claude Code requires a Messages API proxy.")
         print("Qwen3 embedding and reranker launchers are task-specific and have no chat route.")
         return
