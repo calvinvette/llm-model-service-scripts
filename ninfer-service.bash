@@ -28,9 +28,9 @@ serve() {
     echo "Starting NInfer $model_id at $(date -Is)"
     cd "$home"
     export HOME="$home"
-    exec "$home/models/bin/ninfer-serve-jp72" "$model" \
-        --host 127.0.0.1 --port "$port" --model-id "$model_id" \
-        --max-context 32768 --max-concurrency 1 "${options[@]}"
+    exec "${server_binary:-$home/models/bin/ninfer-serve-jp72}" "$model" \
+        --host "${bind_host:-127.0.0.1}" --port "$port" --model-id "$model_id" \
+        --max-context "${max_context:-32768}" --max-concurrency 1 "${options[@]}"
 }
 
 emit_unit() {

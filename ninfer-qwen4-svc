@@ -5,6 +5,10 @@ self=$(realpath "$0")
 home=$(dirname "$(dirname "$(dirname "$self")")")
 model=$home/models/ninfer/qwen4_35b_a3b.ninfer
 model_id=qwen4-moe
+bind_host=0.0.0.0
 port=8081
-options=(--spec mtp --draft-tokens 1)
+max_context=131072
+server_binary=$home/models/bin/ninfer-serve-qwen4-jp72
+options=(--spec mtp --draft-tokens 2 --ple-placement disk --prefill-chunk 128
+         --context-capacity 6GiB --no-cuda-graph)
 source "$(dirname "$self")/ninfer-service.bash"

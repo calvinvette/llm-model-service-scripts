@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+self=$(realpath "$0")
+unit=strata.service
+config=$HOME/.config/strata
+repo=$HOME/workspace/strata-inference-orin
+unit_file=$HOME/.config/systemd/user/$unit
+
+service_unit() {
+    cat <<EOF
+[Unit]
+Description=Strata Orin inference server
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=$self _serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+KillMode=mixed
+KillSignal=SIGINT
+NoNewPrivileges=true
+UMask=0077
+StandardOutput=append:$config/server.log
+StandardError=inherit
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+settings() {
+    /usr/bin/python3 - "$config" "$@" <<'PY'
+import argparse, json, os, sys, tempfile
+from pathlib import Path
+root = Path(sys.argv[1])
+def save(name, data):
+    with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:
+        json.dump(data, f, indent=2)
+        f.write('\n')
+    os.replace(f.name, root/name)
+
+p = argparse.ArgumentParser(prog='strata-svc config', allow_abbrev=False)
+p.add_argument('--context', type=int)
+p.add_argument('--mtp', choices=['off','0',*map(str,range(2,9))])
+p.add_argument('--loops', choices=['off','1','2','3'])
+p.add_argument('--experts')
+action = sys.argv.pop(2)
+a = p.parse_args(sys.argv[2:])
+path = root/'settings.json'
+s = json.loads(path.read_text()) if path.exists() else dict(context=32768,mtp=0,loops=2 if (root/'mode').exists() and (root/'mode').read_text().strip()=='loop' else 1,experts='auto')
+if a.context is not None:
+    if not 4096 <= a.context <= 262144:
+        p.error('context must be 4096..262144 for this service')
+    s['context'] = a.context
+if a.experts is not None:
+    if a.experts != 'auto' and not (a.experts.isdecimal() and 1 <= int(a.experts) <= 10240):
+        p.error('experts must be auto or 1..10240')
+    s['experts'] = a.experts
+if a.loops:
+    s['loops'] = int(a.loops if a.loops!='off' else 1)
+    if s['loops'] > 1 and not a.mtp:
+        s['mtp'] = 0
+if a.mtp:
+    s['mtp'] = int(a.mtp if a.mtp!='off' else 0)
+    if s['mtp'] and not a.loops:
+        s['loops'] = 1
+if s['mtp'] and s['loops'] > 1:
+    p.error('this GGUF cannot combine Loop and MTP')
+mode = 'loop' if s['loops'] > 1 else 'moe'
+c = json.loads((root/f'q4-{mode}.json').read_text())
+args = c['args']
+for flag,key in [('--max-context','context'),('--expert-cache','experts')]:
+    args[args.index(flag)+1] = str(s[key])
+if s['mtp']:
+    mtp = Path.home()/'models/strata-q4/mtp'
+    for name in ['dense.bin','dense.txt','experts.bin','experts.txt','draft_vocab.bin']:
+        if not (mtp/name).is_file():
+            p.error(f'missing {mtp/name}')
+    c.update(mtp=True,drafting='mtp',qwen4_mtp_mode='on',qwen4_mtp=str(mtp),qwen4_mtp_spec=s['mtp'])
+if mode=='loop':
+    if not Path(c['qwen4_loop']).is_file():
+        p.error('Loop adapter missing')
+    c.setdefault('user_args',[]).extend(['--loop-passes',str(s['loops'])])
+if action == 'render':
+    save('runtime.json',c)
+elif action == 'mode':
+    print(mode)
+else:
+    if len(sys.argv)>2:
+        save('settings.json',s)
+    print('Next start:', *[f'{k}={v}' for k,v in s.items()])
+PY
+}
+
+case ${1:-help} in
+    _serve)
+        cd "$repo/terminal"
+        settings render
+        test -x "$HOME/models/bin/strata" || { echo 'Missing Strata engine' >&2; exit 1; }
+        STRATA_API_KEY=$(<"$config/api-key")
+        : "${STRATA_API_KEY:?Missing Strata API key}"
+        [[ $STRATA_API_KEY =~ ^[[:alnum:]_-]+$ ]] || { echo 'Invalid API key' >&2; exit 1; }
+        export STRATA_API_KEY
+        exec /usr/bin/python3 -m serve.server --engine strata --config "$config/runtime.json" \
+            --host 0.0.0.0 --port 8082 --lazy
+        ;;
+    config) shift; settings config "$@" ;;
+    mode)
+        case ${2:-} in
+            "") settings mode ;;
+            moe) settings config --loops 1 ;;
+            loop) settings config --loops 2 ;;
+            *) exit 2 ;;
+        esac ;;
+    stats)
+        /usr/bin/python3 - "$config" <<'PY'
+import json, sys, urllib.request
+from pathlib import Path
+key = (Path(sys.argv[1])/'api-key').read_text().strip()
+req = urllib.request.Request('http://127.0.0.1:8082/metrics',headers={'Authorization':'Bearer '+key})
+try:
+    with urllib.request.urlopen(req,timeout=5) as response:
+        data=json.load(response)
+except OSError as e:
+    sys.exit(f'Strata metrics unavailable: {e}')
+runtime = json.loads((Path(sys.argv[1])/'runtime.json').read_text())
+memory = Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0]
+print(json.dumps(dict(live=data['live'],available_ram_mib=int(memory)//1024,
+    configured_mtp=runtime.get('qwen4_mtp_spec',0) if runtime.get('mtp') else 0,
+    engine={k:v for k,v in (data.get('engine') or {}).items() if k in
+    ('version','max_context','expert_slots','experts','expert_cache_mib','spec','mtp_max','loop_passes')}),indent=2))
+PY
+        ;;
+    service)
+        case ${2:-show} in
+            show) service_unit ;;
+            install)
+                mkdir -p "${unit_file%/*}"
+                service_unit > "$unit_file"
+                systemctl --user daemon-reload
+                ;;
+            *) exit 2 ;;
+        esac ;;
+    start|restart)
+        if (( $# > 1 )); then
+            if [[ $1 == start ]] && systemctl --user is-active --quiet "$unit"; then
+                echo 'Already running. Use restart to apply options.' >&2
+                exit 2
+            fi
+            for opt in "${@:2}"; do
+                case $opt in -h|--help) settings config --help; exit 0 ;; esac
+            done
+            settings config "${@:2}"
+        fi
+        [[ -f $unit_file ]] || "$self" service install
+        systemctl --user "$1" "$unit"
+        ;;
+    stop|status) systemctl --user "$1" "$unit" ;;
+    logs) shift; tail -n 100 "$@" "$config/server.log" ;;
+    completions) echo 'complete -W "start stop restart status stats config logs mode service completions" strata-svc' ;;
+    *) echo 'Usage: strata-svc {start|stop|restart|status|stats|config|logs [-f]|mode [moe|loop]|service [install]|completions}'
+       echo 'config, start and restart persist options: --context N --mtp off|2..8 --loops 1|2|3 --experts auto|N'
+       echo 'Enabling MTP disables Loop and vice versa. Use config to view the next start.'
+       echo 'Endpoint: http://orin2:8082/v1 (model strata). First request loads weights.'
+       case ${1:-help} in help|-h|--help) ;; *) exit 2 ;; esac ;;
+esac

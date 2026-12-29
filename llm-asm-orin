@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Streaming ARM64 Qwen4 engine. One sequence and one CUDA stream at a time."""
+import argparse
+import atexit
+import ctypes as C
+import math
+import os
+from pathlib import Path
+import sys
+
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+import numpy as np
+
+here = Path(__file__).resolve().parent
+installed = (here / 'llm-asm-ref').is_dir()
+sys.path.insert(0, str(here / ('llm-asm-ref' if installed else '../gfx1032/tools')))
+from qwen4_ref import Qwen4
+
+lib = C.CDLL(str(here / ('../bin/llm-asm-orin.so' if installed else 'build/orin.so')))
+ptr, integer = C.c_void_p, C.c_int
+lib.project.argtypes = [integer]*3 + [ptr]*3
+lib.unpack.argtypes = [integer]*3 + [ptr]*2
+lib.stride.argtypes = [integer]*2
+lib.release_gpu.restype = None
+atexit.register(lib.release_gpu)
+
+
+class Rows:
+    def __init__(self, gguf, gpu):
+        self.gguf = gguf
+        self.gpu = gpu
+        self.layout = {}
+        for name, (dims, kind, offset) in gguf.t.items():
+            cols = dims[0]
+            rows = math.prod(dims[1:])
+            stride = lib.stride(kind, cols)
+            start = gguf.data + offset
+            if stride <= 0 or rows <= 0 or start + rows*stride > len(gguf.mm):
+                raise ValueError(f'unsupported or truncated {name}: {dims} type={kind}')
+            self.layout[name] = kind, cols, rows, start, stride
+
+    def read(self, name, first=0, end=None, x=None):
+        kind, cols, rows, start, stride = self.layout[name]
+        end = rows if end is None else end
+        if not 0 <= first < end <= rows:
+            raise IndexError((name, first, end))
+        if x is None:
+            if (end-first)*cols > 16*1024*1024:
+                raise ValueError(f'oversized unprojected tensor {name}')
+            result = np.empty((end-first, cols), np.float32)
+        else:
+            x = np.ascontiguousarray(x, dtype=np.float32)
+            if x.shape != (cols,):
+                raise ValueError((name, x.shape, cols))
+            result = np.empty(end-first, np.float32)
+        chunk = max(1, (8 << 20)//max(stride, cols*4))
+        for row in range(first, end, chunk):
+            n = min(chunk, end-row)
+            packed = np.frombuffer(self.gguf.mm, np.uint8, n*stride, start+row*stride)
+            dest = result[row-first:row-first+n]
+            args = kind, cols, n, packed.ctypes.data
+            if x is not None and self.gpu:
+                rc = lib.project(*args, x.ctypes.data, dest.ctypes.data)
+                if rc == 0:
+                    continue
+                if rc != -2:
+                    raise RuntimeError(f'CUDA projection {name}: {rc}')
+            w = dest if x is None else np.empty((n, cols), np.float32)
+            if lib.unpack(*args, w.ctypes.data):
+                raise RuntimeError(name)
+            if x is not None:
+                dest[:] = w @ x
+        return result.astype(np.float64)
+
+
+class Orin(Qwen4):
+    def __init__(self, main, ple, gpu=True):
+        super().__init__(str(main), str(ple))
+        self.weights = Rows(self.g, gpu)
+        self.g.tensor = self.weights.read
+        self.p.tensor = Rows(self.p, False).read
+        dims = self.p.t['per_layer_token_embd.weight'][0]
+        if dims[0] != self.ple_hd or max(o+v for o,v in zip(self.ple_off,self.ple_voc)) > dims[1]:
+            raise ValueError('incompatible engram geometry')
+        if gpu and lib.init_gpu():
+            raise RuntimeError('CUDA device 0 unavailable')
+
+    def mm(self, x, name):
+        return self.weights.read(name, x=x)
+
+    def expert(self, name, e, x):
+        n = self.g.t[name][0][1]
+        return self.weights.read(name, int(e)*n, (int(e)+1)*n, x)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-m', '--model', required=True)
+    parser.add_argument('--ple-gguf', required=True)
+    parser.add_argument('--cpu', action='store_true')
+    parser.add_argument('--cache-mib', type=int, default=0, help='GPU packed weight LRU budget')
+    parser.add_argument('--inspect', action='store_true')
+    parser.add_argument('--tokens', help='comma-separated prompt IDs')
+    parser.add_argument('-n', type=int, default=1)
+    parser.add_argument('--serve', action='store_true')
+    parser.add_argument('--port', type=int, default=8083)
+    parser.add_argument('--max-seq', type=int, default=32768)
+    parser.add_argument('-p', '--prompt')
+    parser.add_argument('--chat', action='store_true', help='apply the GGUF chat template to -p')
+    a = parser.parse_args()
+    if not 1 <= a.max_seq <= 262144 or not 1 <= a.port <= 65535:
+        parser.error('invalid context or port')
+    model = Orin(a.model, a.ple_gguf, not (a.cpu or a.inspect))
+    if a.inspect:
+        print(f'SM{lib.device_sm()} layers={model.L} experts={model.E} top_k={model.topk} tensors={len(model.g.t)} engram={model.p.t}')
+        return
+    if a.cache_mib:
+        available = int(Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0])//1024
+        if a.cpu or not 0 < a.cache_mib <= available - 2048:
+            parser.error('GPU cache must leave at least 2048 MiB available')
+        lib.cache_mib.restype = None
+        lib.cache_mib(a.cache_mib)
+    if a.serve or a.prompt is not None:
+        from chat_orin import Text, generate, serve
+        text = Text(lib, a.model, model.g.kv)
+        if a.serve:
+            return serve(model, text, a.port, a.max_seq)
+        prompt = text.chat([dict(role='user', content=a.prompt)]) if a.chat else a.prompt
+        for piece, _ in generate(model, text, text.encode(prompt), a.n, a.max_seq):
+            print(piece, end='', flush=True)
+        print()
+        return
+    if not a.tokens or a.n < 1:
+        parser.error('provide --tokens and a positive -n')
+    ids = list(map(int, a.tokens.split(',')))
+    if len(ids)+a.n > a.max_seq:
+        parser.error('request exceeds context')
+    for token in ids:
+        logits = model.step(token)
+    for i in range(a.n):
+        if i:
+            logits = model.step(token)
+        token = int(np.argmax(logits))
+        print(token, flush=True)
+        if token == model.g.kv['tokenizer.ggml.eos_token_id']:
+            break
+
+
+if __name__ == '__main__':
+    main()

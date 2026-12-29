@@ -1,0 +1,126 @@
+#!/usr/bin/python3
+import argparse, json, os, platform, subprocess, sys, tempfile
+from pathlib import Path
+
+home = Path.home()
+models = home/'models'
+bin_dir = models/'bin'
+conf = home/'.config/llm.asm'
+unit = 'llm.asm.service'
+unit_path = home/'.config/systemd/user'/unit
+settings = conf/'settings.json'
+os.umask(0o077)
+conf.mkdir(parents=True, exist_ok=True)
+cfg = json.loads(settings.read_text()) if settings.exists() else dict(variant='ud-q4', engram='auto', context=32768)
+parser = argparse.ArgumentParser(description='Qwen4-35B-A3B MoE, http://127.0.0.1:8083/v1. ARM64 uses the llm.asm Orin engine with GGML CUDA. Options persist with config/start/restart.')
+parser.add_argument('action',choices='config check inspect command start restart stop status stats logs service completions _serve'.split())
+parser.add_argument('sub',nargs='?',choices=['show','install'])
+parser.add_argument('--variant',choices=['ud-q4','ud-original','ista-iq3','ista-q4'])
+parser.add_argument('--engram',choices=['auto','q4','q8'],help='auto uses the paired second shard')
+parser.add_argument('--context',type=int)
+parser.add_argument('--cache-mib',type=int,help='ARM64 packed GPU weight cache (0 disables)')
+cfg.setdefault('cache_mib',0)
+parser.add_argument('-f',action='store_true')
+a = parser.parse_args()
+act = a.action
+if a.sub and act!='service': parser.error('show/install require service')
+ctl = ['systemctl','--user']
+def run(*cmd):
+    sys.exit(subprocess.call(cmd))
+if act=='service':
+    content = f"""[Unit]
+Description=llm.asm Qwen4-35B-A3B MoE
+After=network.target
+
+[Service]
+Type=exec
+ExecStart={Path(__file__).resolve()} _serve
+NoNewPrivileges=true
+UMask=0077
+TimeoutStopSec=60
+StandardOutput=append:{conf}/server.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target
+"""
+    if a.sub=='install':
+        unit_path.parent.mkdir(parents=True,exist_ok=True)
+        unit_path.write_text(content)
+        run(*ctl,'daemon-reload')
+    print(content)
+    sys.exit()
+if act in ('stop','status'): run(*ctl,act,unit)
+if act=='logs': run('tail','-n','100',*(['-f'] if a.f else []),conf/'server.log')
+if act=='stats': run('curl','-fsS','--max-time','5','http://127.0.0.1:8083/health')
+if act=='completions':
+    print('complete -W "config check inspect command start restart stop status stats logs service" llm.asm-svc')
+    sys.exit()
+updates = {k:v for k,v in vars(a).items() if k in cfg and v is not None}
+cfg.update(updates)
+if not 0 <= cfg['cache_mib'] <= 65536: parser.error('invalid cache size')
+if not 1 <= cfg['context'] <= 262144: parser.error('context outside 1..262144')
+v = cfg['variant']
+base = models/'Qwen4-35B-A3B-GGUF_UD-Q4_K_XL'
+prefix = 'Qwen4-35B-A3B-'
+if v.startswith('ista'):
+    model = models/'ISTA'/(prefix+'GSQ-RCO-'+('IQ3_S' if v=='ista-iq3' else 'Q4_K_S')+'-00001-of-00002.gguf')
+else:
+    model = base/('current' if v=='ud-q4' else '')/'UD-Q4_K_XL'/(prefix+'UD-Q4_K_XL-00001-of-00002.gguf')
+ple = model.with_name(model.name.replace('00001','00002'))
+if cfg['engram']=='q4':
+    ple = base/'UD-Q4_K_XL'/(prefix+'UD-Q4_K_XL-00002-of-00002.gguf')
+elif cfg['engram']=='q8' and not v.startswith('ista'):
+    ple = base/'engram'/(prefix+'engram-Q8_0.gguf_file')
+for path in (model,ple):
+    with path.open('rb') as f:
+        if f.read(4)!=b'GGUF': sys.exit(f'Invalid GGUF: {path}')
+if act=='start' and subprocess.call([*ctl,'is-active','--quiet',unit])==0:
+    sys.exit('Already active. Use restart to apply changes.')
+if updates and act in ('config','start','restart'):
+    with tempfile.NamedTemporaryFile('w',dir=conf,delete=False) as f:
+        json.dump(cfg,f)
+    os.replace(f.name,settings)
+if act=='config':
+    print(cfg, model, ple.resolve(),sep='\n')
+    sys.exit()
+if platform.machine() == 'aarch64':
+    engine = Path(__file__).resolve().with_name('llm-asm-orin')
+    args = [str(engine), '-m', str(model), '--ple-gguf', str(ple), '--max-seq', str(cfg['context'])]
+    args.extend(['--cache-mib',str(cfg['cache_mib'])])
+    cmd = [*args, '--serve', '--port', '8083']
+    if act == 'command':
+        import shlex
+        print(shlex.join(cmd))
+        sys.exit()
+    if act == '_serve':
+        os.execv(cmd[0], cmd)
+    rc = subprocess.call([*args, '--inspect'])
+    if rc or act in ('inspect','check'):
+        sys.exit(rc)
+else:
+    native = platform.machine()=='x86_64'
+    runner = [] if native else [bin_dir/'llm-asm-qemu-x86_64']
+    if act=='inspect':
+        for path in (model,ple):
+            print(path,flush=True)
+            subprocess.run([*runner,bin_dir/'llm-asm','inspect',path],check=True)
+        sys.exit()
+    engine = bin_dir/'qwen35'
+    args = ['-m',str(model),'--ple-gguf',str(ple),'--gpu','0','--max-seq',str(cfg['context'])]
+    cmd = [str(bin_dir/'asm-llm-server'),'--host','127.0.0.1','--port','8083','--model','qwen4-35b-a3b','--template','qwen3','--engine',str(engine)]
+    for arg in [*args,'--serve-abi']:
+        cmd.extend(['--engine-arg',arg])
+    if act=='command':
+        import shlex
+        print(shlex.join(cmd))
+        sys.exit()
+    if not native:
+        print('Qwen4 GPU serving requires x86-64. ARM64 supports offline inspection here.',file=sys.stderr)
+        if act!='check': sys.exit(1)
+    rc = subprocess.call([*runner,engine,*args,'--inspect'])
+    if rc or not native: sys.exit(rc or 1)
+    if act=='check': sys.exit()
+    if act=='_serve': os.execv(cmd[0],cmd)
+if not unit_path.exists(): subprocess.run([__file__,'service','install'],check=True)
+run(*ctl,act,unit)

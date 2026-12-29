@@ -20,7 +20,8 @@ HOME = Path.home()
 LOCAL = "http://127.0.0.1"
 GLIMMER_URL = LOCAL + ":8000/v1"
 GLIMMER_RESPONSES_URL = LOCAL + ":8001/v1"
-MODEL_ALIASES = {"ninfer-qwen38": "ninfer-qwen38-27b", "ninfer-qwen4": "ninfer-qwen4-moe", "qwen4-moe": "ninfer-qwen4-moe", "muse-inference": "glimmer", "glimmer_1_5": "glimmer"}
+MODEL_ALIASES = {"llm-asm": "llm.asm", "llm.asm-qwen4": "llm.asm", "ninfer-qwen38": "ninfer-qwen38-27b", "ninfer-qwen4": "ninfer-qwen4-moe", "qwen4-moe": "ninfer-qwen4-moe",
+                 "llama-server-qwen4": "qwen4-35b-a3b", "muse-inference": "glimmer", "glimmer_1_5": "glimmer"}
 STAMP = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
@@ -59,13 +60,14 @@ def toml_parser():
 
 
 def catalog(include_proxy):
+    qwen4_host = "http://orin2" if os.uname().nodename.split(".")[0] == "orin1" else LOCAL
     result = {
         "ista-daslab-q38-27b": (LOCAL + ":8080/v1", "ista-daslab-q38-27b", 4096, None),
         "nari-llama": (LOCAL + ":8080/v1", "nari-llama", 4096, None),
         "ninfer-qwen38-27b": (LOCAL + ":8080/v1", "qwen3.8-27b", 32768, None),
         "ninfer-qwen36-35b-a3b": (LOCAL + ":8080/v1", "qwen3.6-35b-a3b", 32768, None),
-        "ninfer-qwen4-moe": (LOCAL + ":8081/v1", "qwen4-moe", 32768, None),
-        "qwen4-35b-a3b": (LOCAL + ":1701/v1", "qwen4-35b-a3b", 32768, None),
+        "ninfer-qwen4-moe": ("http://orin2:8081/v1", "qwen4-moe", 131072, None),
+        "qwen4-35b-a3b": (qwen4_host + ":1701/v1", "qwen4-35b-a3b", 65536, None),
     }
     tess_dir = directory("TESS_MODEL_DIR", ROOT / "Tess-4.5-26B-A3B-GGUF")
     tess_quant = os.environ.get("TESS_QUANT") or "NVFP4"
@@ -75,13 +77,25 @@ def catalog(include_proxy):
     tess_model = tess_dir / f"Tess-4.5-Inkling-2-Mini-{tess_quant}.gguf"
     result["tess-4.5-26b-a3b"] = (f"{LOCAL}:{tess_port}/v1", str(tess_model), 32768, None)
     router = configparser.ConfigParser(interpolation=None)
-    with (ROOT / "llama-server.ini").open() as source:
-        router.read_string("[preset]\n" + source.read(), source=str(ROOT / "llama-server.ini"))
+    router_path = ROOT / "llama-server.ini"
+    if router_path.exists():
+        router.read_string("[preset]\n" + router_path.read_text(), source=str(router_path))
     for section in router.sections():
         model = router[section]
         if model.get("model"):
             result[section] = (LOCAL + ":1701/v1", model.get("alias", section),
                                model.getint("ctx-size", 32768), None)
+    asm_settings = HOME / ".config/llm.asm/settings.json"
+    asm_context = json.loads(asm_settings.read_text())["context"] if asm_settings.exists() else 32768
+    result["llm.asm"] = (LOCAL + ":8083/v1", "qwen4-35b-a3b", asm_context, None)
+    result["strata"] = ("http://orin2:8082/v1", "strata", 32768, None)
+    settings = HOME / ".config/vllm/settings.json"
+    cfg = json.loads(settings.read_text()) if settings.exists() else {}
+    port = int(os.getenv("VLLM_PORT") or cfg.get("port", 8083))
+    context = int(os.getenv("VLLM_CONTEXT") or cfg.get("context", 4096))
+    if not 1 <= port <= 65535 or context < 1:
+        raise ValueError("Invalid VLLM_PORT or VLLM_CONTEXT")
+    result["vllm"] = (f"{LOCAL}:{port}/v1", "vllm", context, None)
     result["glimmer"] = (GLIMMER_URL, "glimmer_1_5", 16384, None)
     result["magnitude-qwen4-35b-a3b"] = (
         LOCAL + ":10100/inference/v1", "local:qwen4-35b-a3b-q4_k_m:d5a8fa3058a8", 393216, None)
@@ -109,6 +123,8 @@ def selection(given, choices, label):
     for item in re.split(r"[,\s]+", " ".join(given).strip()):
         if label == "model":
             item = MODEL_ALIASES.get(item, item)
+        elif label == "agent" and item == "opencode2":
+            item = "opencode"
         if item == "all":
             selected.extend(choices)
         elif item in choices:
@@ -191,6 +207,10 @@ def one_file(agent, routes):
             entry = config.setdefault("provider", {}).setdefault(provider, {})
             entry.update(npm="@ai-sdk/openai-compatible", name=provider)
             entry.setdefault("options", {}).update(baseURL=base, apiKey=secret or "local")
+            if key == "qwen4-35b-a3b":
+                # NVMe prefill can take several minutes before the first token.
+                for option in ("timeout", "headerTimeout", "chunkTimeout"):
+                    entry["options"].setdefault(option, 30 * 60 * 1000)
             entry.setdefault("models", {}).setdefault(wire, {}).update(
                 name=key, limit={"context": context, "output": output})
         elif agent == "copilot":
@@ -240,7 +260,10 @@ def profile(agent, key, route):
         provider = config.setdefault("model_providers", {}).setdefault(name, {})
         provider.update(name=name, base_url=base, wire_api="responses")
         if secret:
-            provider["env_key"] = "LITELLM_API_KEY"
+            env_key = {"strata": "STRATA_API_KEY", "vllm": "VLLM_API_KEY"}.get(key, "LITELLM_API_KEY")
+            provider["env_key"] = env_key
+            if key in ("strata", "vllm"):
+                print(f"Export {env_key} before launching Codex.")
     else:
         anthropic_base = base.removesuffix("/v1")
         if key == "magnitude-qwen4-35b-a3b" and anthropic_base.endswith("/inference"):
@@ -265,8 +288,8 @@ def private_write(path, contents):
 
 def main():
     parser = argparse.ArgumentParser(prog=Path(sys.argv[1]).name, description="Register local chat models in agent config files.")
-    parser.add_argument("--agent", action="append", help="Agent IDs, comma-separated or repeated, or all")
-    parser.add_argument("--model", action="append", help="Model IDs, comma-separated or repeated, or all (ninfer-qwen38 selects ninfer-qwen38-27b, ninfer-qwen4 or qwen4-moe selects ninfer-qwen4-moe, glimmer also accepts muse-inference and glimmer_1_5)")
+    parser.add_argument("--agent", action="append", help="Agent IDs, comma-separated or repeated, or all (opencode2 selects opencode)")
+    parser.add_argument("--model", action="append", help="Model IDs, comma-separated or repeated, or all (llama-server-qwen4 selects qwen4-35b-a3b, ninfer-qwen38 selects ninfer-qwen38-27b, ninfer-qwen4 or qwen4-moe selects ninfer-qwen4-moe, glimmer also accepts muse-inference and glimmer_1_5)")
     parser.add_argument("--list", action="store_true", help="List agents and model routes")
     parser.add_argument("--apply", action="store_true", help="Write config files with backups; default is a preview")
     parser.add_argument("--via-litellm", action="store_true", help="Also offer matching LiteLLM aliases; uses LITELLM_API_KEY if exported")
@@ -276,8 +299,11 @@ def main():
     models = catalog(args.via_litellm)
     if args.list:
         print("Agents:", ", ".join(AGENTS))
+        print("opencode2 uses the OpenCode config. On orin1, llama-server-qwen4 connects to orin2.")
         for key, (url, wire, _, _) in models.items():
             print(f"  {key}: {url} ({wire})")
+        print("llama-server-qwen4 selects qwen4-35b-a3b for all llama-server-qwen4-start.sh variants.")
+        print("llm.asm (also llm-asm) targets llm.asm-svc Qwen4 MoE. Run llm.asm-svc check before serving.")
         print("ninfer-qwen38-svc starts ninfer-qwen38-27b (Qwen3.8-27B).")
         print("ninfer-qwen4-svc targets ninfer-qwen4-moe (Qwen4-35B-A3B, requires a Qwen4Moe-capable build).")
         print(f"Glimmer (muse-inference) uses {GLIMMER_RESPONSES_URL} for Codex. Claude Code requires a Messages API proxy.")
@@ -285,6 +311,28 @@ def main():
         return
     agents = selection(args.agent, AGENTS, "agent")
     routes = {key: models[key] for key in selection(args.model, tuple(models), "model")}
+    if "vllm" in routes:
+        token = os.getenv("VLLM_API_KEY", "").strip()
+        if not token:
+            if any(item.startswith("vllm=") for item in args.base_url):
+                raise ValueError("Set VLLM_API_KEY explicitly for a vllm URL override")
+            token = (HOME / ".config/vllm/api-key").read_text().strip()
+        if not token:
+            raise ValueError("Set VLLM_API_KEY or run vllm-svc service install")
+        routes["vllm"] = (*routes["vllm"][:3], token)
+    if "strata" in routes:
+        secret = os.getenv("STRATA_API_KEY", "").strip()
+        if not secret:
+            key_file = HOME / ".config/strata/api-key"
+            key_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                key_file.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+            secret = key_file.read_text().strip()
+            if not secret:
+                raise ValueError(f"{key_file} is empty. Add the Strata API key from orin2 or set STRATA_API_KEY, then rerun.")
+        routes["strata"] = (*routes["strata"][:3], secret)
     for override in args.base_url:
         key, sep, url = override.partition("=")
         key = MODEL_ALIASES.get(key, key)
@@ -307,6 +355,9 @@ def main():
     for agent in agents:
         if agent in ("codex", "claude-code"):
             for key, route in routes.items():
+                if key == "llm.asm" and route[0] == LOCAL + ":8083/v1":
+                    print(f"Skipping {agent} for llm.asm. Use --base-url llm.asm=URL with a compatible API proxy.", file=sys.stderr)
+                    continue
                 if key == "glimmer" and route[0] == GLIMMER_URL:
                     if agent == "claude-code":
                         print("Skipping claude-code for glimmer: use --base-url glimmer=URL with a Messages API proxy.", file=sys.stderr)
