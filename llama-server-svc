@@ -1,11 +1,14 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
 unit=llama-server.service
-project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+description='llama-server (model preset router)'
+system_unit=yes
+service_options() { printf 'Restart=on-failure\nRestartSec=5s\n'; }
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
 server="$project_dir/bin/llama-server"
 lora="${LLAMA_SERVER_LORA-$HOME/models/Qwen3.8-27B-opencode-lora-F16.gguf}"
-mode=start
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -15,11 +18,11 @@ while (( $# )); do
             (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || fail "$1 requires a value"
             lora="$2"; shift 2 ;;
         --no-lora) lora=; shift ;;
-        --print-command) mode=print; shift ;;
-        --foreground) mode=foreground; shift ;;
+        --print-command) action=command; shift ;;
+        --foreground) action=_serve; shift ;;
         -h|--help)
             cat <<'HELP'
-Usage: llama-server-start.sh [options]
+Usage: llama-server-svc start [options]
   --lora FILE       LLAMA_SERVER_LORA, defaults to ~/models/Qwen3.8-27B-opencode-lora-F16.gguf
   --no-lora         Disable the LoRA adapter
   --foreground      Run the server directly
@@ -43,17 +46,8 @@ if [[ -n "$lora" ]]; then
     args+=(--lora "$lora")
 fi
 
-case "$mode" in
-    print) printf '%q ' "$server" "${args[@]}"; printf '\n'; exit 0 ;;
-    foreground) cd "$project_dir"; exec "$server" "${args[@]}" ;;
-esac
+settings() {
+    write_setting LLAMA_SERVER_LORA "$lora"
+}
 
-if systemctl is-active --quiet "$unit"; then
-    fail "$unit is already active. Stop it before applying new settings."
-fi
-
-value="${lora//\\/\\\\}"
-value="${value//\"/\\\"}"
-[[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || fail "LLAMA_SERVER_LORA contains a newline"
-printf 'LLAMA_SERVER_LORA="%s"\n' "$value" | sudo tee /run/llama-server.env >/dev/null
-sudo systemctl start "$unit"
+launch "$server" "${args[@]}"

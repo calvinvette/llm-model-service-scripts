@@ -302,7 +302,7 @@ def main():
         print("opencode2 uses the OpenCode config. On orin1, llama-server-qwen4 connects to orin2.")
         for key, (url, wire, _, _) in models.items():
             print(f"  {key}: {url} ({wire})")
-        print("llama-server-qwen4 selects qwen4-35b-a3b for all llama-server-qwen4-start.sh variants.")
+        print("llama-server-qwen4 selects qwen4-35b-a3b for all llama-server-qwen4-svc variants.")
         print("llm.asm (also llm-asm) targets llm.asm-svc Qwen4 MoE. Run llm.asm-svc check before serving.")
         print("ninfer-qwen38-svc starts ninfer-qwen38-27b (Qwen3.8-27B).")
         print("ninfer-qwen4-svc targets ninfer-qwen4-moe (Qwen4-35B-A3B, requires a Qwen4Moe-capable build).")

@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+unit=magnitude-local.service
+description="Magnitude local inference"
+extra_help="Use start [MODEL ...] or start --qwen4"
+service_logs() {
+    tail -n 40 "$@" "$HOME/.magnitude/logs/service.log" "$HOME/.magnitude/logs/inference.log"
+}
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
+cli="$project_dir/bin/magnitude"
+if [[ ${1:-} == --qwen4 ]]; then
+    shift
+    set -- local:qwen4-35b-a3b-q4_k_m:d5a8fa3058a8 "$@"
+fi
+launch env CUDA_VISIBLE_DEVICES= MAGNITUDE_ICN_PATH="$project_dir/bin/.magnitude/inference/installation.json" "$cli" serve
+for ((i=0;i<90;i++)); do
+    if "$cli" models list >/dev/null 2>&1; then
+        if (( $# )); then exec "$cli" models load "$@"; fi
+        exec "$cli" status
+    fi
+    systemctl --user is-active --quiet "$unit" || break
+    sleep 1
+done
+echo 'Magnitude unavailable. Check magnitude-svc logs' >&2
+exit 1

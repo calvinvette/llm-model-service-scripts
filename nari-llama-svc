@@ -1,15 +1,17 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
 unit=nari-llama.service
-project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+description='Nari llama-server (Qwen3.8-27B IQ3_S by default)'
+system_unit=yes
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
 server="$project_dir/bin/nari-llama-server"
 model_dir="${NARI_LLAMA_MODEL_DIR:-$project_dir/strata-orin-validation/ISTA-DASLab-IQ3_S-GGUF}"
 quant="${NARI_LLAMA_QUANT:-IQ3_S}"
 mtp_size="${NARI_LLAMA_MTP_SIZE:-4}"
 mtp_model="${NARI_LLAMA_MTP_MODEL:-embedded}"
 lora="${AGENTIC_LORA_MODEL-$HOME/models/Qwen3.8-27B-opencode-lora-F16.gguf}"
-mode=start
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -26,11 +28,11 @@ while (( $# )); do
             esac
             shift 2 ;;
         --no-lora) lora=; shift ;;
-        --print-command) mode=print; shift ;;
-        --foreground) mode=foreground; shift ;;
+        --print-command) action=command; shift ;;
+        --foreground) action=_serve; shift ;;
         -h|--help)
             cat <<'HELP'
-Usage: nari-llama-start.sh [options]
+Usage: nari-llama-svc start [options]
   --model-dir DIR     NARI_LLAMA_MODEL_DIR, defaults to the local IQ3_S directory
   --quant QUANT       NARI_LLAMA_QUANT, defaults to IQ3_S
   --mtp-size N        NARI_LLAMA_MTP_SIZE, defaults to 4; 0 disables MTP
@@ -74,28 +76,12 @@ else
     fi
 fi
 
-case "$mode" in
-    print) printf '%q ' "$server" "${args[@]}"; printf '\n'; exit 0 ;;
-    foreground) exec "$server" "${args[@]}" ;;
-esac
-
-if systemctl is-active --quiet "$unit"; then
-    fail "$unit is already active. Stop it before applying new settings."
-fi
-
-write_setting() {
-    local key="$1" value="$2"
-    [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || fail "$key contains a newline"
-    value="${value//\\/\\\\}"
-    value="${value//\"/\\\"}"
-    printf '%s="%s"\n' "$key" "$value"
-}
-settings="$(
+settings() {
     write_setting NARI_LLAMA_MODEL_DIR "$model_dir"
     write_setting NARI_LLAMA_QUANT "$quant"
     write_setting NARI_LLAMA_MTP_SIZE "$mtp_size"
     write_setting NARI_LLAMA_MTP_MODEL "$mtp_model"
     write_setting AGENTIC_LORA_MODEL "$lora"
-)"
-printf '%s\n' "$settings" | sudo tee /run/nari-llama.env >/dev/null
-sudo systemctl start "$unit"
+}
+
+launch "$server" "${args[@]}"

@@ -3,10 +3,10 @@
 Built from ggml-org/llama.cpp fd36a77cf for CUDA 13.2, SM 87. Run from ~/models/scripts.
 
 ```bash
-./llama-server-qwen4-start.sh --print-command
-./llama-server-qwen4-start.sh --variant ud-q4 --spec dflash2
-./llama-server-qwen4-logs.sh
-./llama-server-qwen4-stop.sh
+./llama-server-qwen4-svc command
+./llama-server-qwen4-svc start --variant ud-q4 --spec dflash2
+./llama-server-qwen4-svc logs -f
+./llama-server-qwen4-svc stop
 ```
 
 The launcher keeps the existing unauthenticated 0.0.0.0:1701 listener. Use only on a trusted network. Stop other inference servers before launching to free shared memory. Use --foreground to skip systemd.

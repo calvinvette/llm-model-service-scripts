@@ -18,14 +18,42 @@ Run:
 scripts/download_models.sh
 ```
 
-## `llama-server-start.sh`
+## Model services
 
-Starts a local `llama-server` OpenAI-compatible endpoint for Qwen3.5 4B MTP on `127.0.0.1:1701`.
-
-Run:
+Run controllers as the model owner from `~/models/scripts`. For example,
 
 ```bash
-scripts/llama-server-start.sh
+./llama-server-svc command --no-lora
+./llama-server-svc start --no-lora
+./llama-server-svc status
+./llama-server-svc logs -f
+./llama-server-svc stop
 ```
 
-The API layer should treat this as one possible LLM backend, not as a hard dependency. Model providers must remain configurable via environment variables, config files, and command-line arguments.
+Each controller also supports `restart`, `service show`, `service install`, and
+`completions`. Use `--help` for model options. Installation reloads systemd
+without enabling or starting the unit. Start and restart install missing units
+and migrate units that still reference the old foreground scripts. Run
+`service install` before rebooting if those old units are enabled.
+
+Use `service enable` to install a missing unit and enable automatic startup.
+System units start at boot and user units normally start at login.
+`service disable` removes automatic startup. Neither changes the current running state.
+
+| Controller | Scope | Endpoint or usage |
+| --- | --- | --- |
+| `ista-daslab-svc` | system | 127.0.0.1:8080, unit `ista-daslab-q38-27b` |
+| `nari-llama-svc` | system | 127.0.0.1:8080 |
+| `llama-server-svc` | system | 0.0.0.0:1701, preset router |
+| `llama-server-qwen4-svc` | system | 0.0.0.0:1701, [Qwen4 options](llama-server-qwen4-usage.md) |
+| `llama-embedding-svc` | user | 0.0.0.0:1703 |
+| `llama-reranking-svc` | user | 0.0.0.0:1704 |
+| `ninfer-qwen36-35b-a3b-svc` | user | 0.0.0.0:8080 |
+| `ninfer-qwen38-27b-svc` | user | 0.0.0.0:8080 |
+| `litellm-svc` | user | Podman Compose with the user Podman socket |
+| `magnitude-svc` | user | `start --qwen4` or `start MODEL`, unit `magnitude-local` |
+
+Stop servers sharing a port before switching. Stop any manually launched
+embedding, reranking or NInfer process before the first managed start.
+NInfer logs are filtered by user unit across accessible journals. LiteLLM reads Compose logs and Magnitude
+reads its service and inference logs. Use `logs -f` to follow output.

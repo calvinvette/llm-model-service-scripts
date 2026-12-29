@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+
+unit=llama-reranking.service
+description="Qwen3 reranking server"
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
+(( $# == 0 )) || { usage >&2; exit 2; }
+server="$project_dir/bin/llama-server"
+if [[ ! -x $server ]]; then server=llama-server; fi
+launch "$server" \
+  -m "$project_dir"/Qwen3-Reranker-0.6B-GGUF/Qwen3-Reranker-0.6B-Q6_K.gguf \
+  --embedding \
+  --reranking \
+  --pooling rank \
+  --host 0.0.0.0 \
+  --port 1704 \
+  -ngl 99

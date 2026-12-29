@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+
+unit=ninfer-qwen36-35b-a3b.service
+description="ninfer-qwen36-35b-a3b inference server"
+
+service_options() { echo "EnvironmentFile=-$HOME/.config/${unit%.service}/server.env"; }
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
+(( $# == 0 )) || { usage >&2; exit 2; }
+server=${SERVER_BINARY:-$project_dir/bin/ninfer-serve}
+model="$project_dir/qwen3_6_35b_a3b_v2/qwen3_6_35b_a3b.ninfer"
+[[ -x $server ]] || { echo "Missing executable $server" >&2; exit 1; }
+[[ -f $model ]] || { echo "Missing model $model" >&2; exit 1; }
+if [[ $action == start || $action == restart ]]; then
+    config="$HOME/.config/${unit%.service}"
+    mkdir -p "$config"
+    write_setting SERVER_BINARY "$(realpath "$server")" >"$config/server.env"
+fi
+export PATH="$project_dir/bin:$PATH"
+launch env LD_LIBRARY_PATH="$project_dir/lib/ninfer${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$server" "$model" \
+    --host 0.0.0.0 \
+    --port 8080 \
+    --max-context 32768 \
+    --kv-capacity 32768 \
+    --max-concurrency 1 \
+    --kv-dtype int8 \
+    --spec mtp \
+    --draft-tokens 2 \
+    --host-kv-mib 256 \
+    --host-state-slots 1 \
+    --lm-head-draft

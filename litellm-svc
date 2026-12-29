@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+
+unit=litellm.service
+description="LiteLLM Podman Compose stack"
+dependencies=$'Requires=podman.socket\nAfter=podman.socket'
+service_type=oneshot
+service_options() {
+    echo RemainAfterExit=yes
+    echo "ExecStop=\"$self\" _stop"
+}
+compose() {
+    export PATH="$project_dir/bin:$PATH"
+    cd "$project_dir/litellm"
+    exec podman compose -f litellm-container-compose.yml "$@"
+}
+service_stop() {
+    # Also handle stacks started before the systemd unit was installed.
+    if systemctl --user is-active --quiet "$unit"; then
+        exec systemctl --user stop "$unit"
+    fi
+    compose stop
+}
+service_logs() { compose logs "$@"; }
+if [[ ${1:-} == _stop ]]; then
+    project_dir=$(dirname "$(dirname "$(realpath "$0")")")
+    compose stop
+fi
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
+(( $# == 0 )) || { usage >&2; exit 2; }
+if [[ $action == _serve ]]; then compose up -d; fi
+launch podman compose -f litellm-container-compose.yml up -d

@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+
+unit=llama-embedding.service
+description="Qwen3 embedding server"
+source "$(dirname "$(realpath "$0")")/model-service.bash"
+
+(( $# == 0 )) || { usage >&2; exit 2; }
+server="$project_dir/bin/llama-server"
+if [[ ! -x $server ]]; then server=llama-server; fi
+launch "$server" \
+  -m "$project_dir"/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf \
+  --embedding \
+  --pooling mean \
+  --host 0.0.0.0 \
+  --port 1703 \
+  -ngl 99
